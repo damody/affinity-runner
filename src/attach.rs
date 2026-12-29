@@ -188,6 +188,11 @@ pub fn run(a: &[String], all: &Topo) -> R<i32> {
                 return Err("expected --apply".into());
             }
             let write = a.len() == 3;
+            let _writer = if write {
+                Some(watch::writer(None)?)
+            } else {
+                None
+            };
             let p: Plan = serde_json::from_slice(&fs::read(&a[1])?)?;
             let after = desired(&p, all)?;
             let (expected, want) = if restore {

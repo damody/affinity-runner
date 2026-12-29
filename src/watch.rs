@@ -33,6 +33,11 @@ fn recover(dir: &Path) -> R<i32> {
         }
         let done = file.with_extension("done");
         if done.try_exists()? {
+            if fs::read(&done)? != b"true" {
+                errors += 1;
+                eprintln!("invalid completion record {}", done.display());
+                continue;
+            }
             continue;
         }
         let result = (|| -> R<()> {
@@ -112,6 +117,7 @@ struct Policy<'a> {
     reserved: Topo,
     all: &'a Topo,
     hybrid: bool,
+    shared_l3: bool,
     dir: &'a Path,
     apply: bool,
     owner_handle: HANDLE,
@@ -170,7 +176,15 @@ impl Policy<'_> {
             }
             want.sets.sort();
         }
-        if want == s {
+        if want == s
+            && !(self.shared_l3
+                && owner
+                && self.apply
+                && !self
+                    .dir
+                    .join(format!("{}-{}.json", s.pid, s.created))
+                    .exists())
+        {
             return Ok(());
         }
         let file = self.dir.join(format!("{}-{}.json", s.pid, s.created));
@@ -184,7 +198,9 @@ impl Policy<'_> {
                 save(&file, &entry)?
             } else {
                 let saved: Entry = serde_json::from_slice(&fs::read(&file)?)?;
-                if saved.before != entry.before || saved.hard != hard || saved.after != entry.after
+                if (!(self.shared_l3 && owner) && saved.before != entry.before)
+                    || saved.hard != hard
+                    || saved.after != entry.after
                 {
                     return Err("external change conflicts with journal".into());
                 }
@@ -198,7 +214,9 @@ impl Policy<'_> {
             {
                 return Err("watch ended".into());
             }
-            write_state(h, &entry.after, hard)?;
+            if entry.before != entry.after {
+                write_state(h, &entry.after, hard)?;
+            }
         }
         eprintln!(
             "{} {} {} {} {}",
@@ -211,13 +229,74 @@ impl Policy<'_> {
         Ok(())
     }
 }
+// Keep the named object alive until all restore attempts finish.
+fn machine_guard() -> R<Handle> {
+    let name: Vec<u16> = r"Global\AffinityRunner.Watch.Writer.v1"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    unsafe {
+        SetLastError(0);
+        let raw = CreateMutexW(null(), 0, name.as_ptr());
+        let code = GetLastError();
+        let guard = Handle::new(raw, "watch writer guard")?;
+        if code == ERROR_ALREADY_EXISTS {
+            return Err("another affinity writer is active across directories".into());
+        }
+        Ok(guard)
+    }
+}
+// Persist the recovery obligation independently of the caller's working directory.
+// All accesses happen under the same named guard, including manual apply/restore.
+fn pending() -> R<PathBuf> {
+    let root = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA missing")?);
+    if !root.is_absolute() {
+        return Err("invalid LOCALAPPDATA".into());
+    }
+    Ok(root.join("AffinityRunner-watch-pending-v1.json"))
+}
+pub(super) fn writer(retry: Option<&Path>) -> R<Handle> {
+    let guard = machine_guard()?;
+    let file = pending()?;
+    if file.try_exists()? {
+        let dir: PathBuf = serde_json::from_slice(&fs::read(&file)?)
+            .map_err(|e| format!("invalid pending journal pointer {}: {e}", file.display()))?;
+        if retry.map(fs::canonicalize).transpose()?.as_ref() != Some(&dir) {
+            return Err(
+                format!("unfinished watch; recover {} --apply first", dir.display()).into(),
+            );
+        }
+    }
+    Ok(guard)
+}
+fn arm(dir: &Path) -> R<()> {
+    let file = pending()?;
+    if !file.try_exists()? {
+        save(&file, &fs::canonicalize(dir)?)?
+    }
+    Ok(())
+}
+fn finish(dir: &Path) -> R<i32> {
+    let status = recover(dir)?;
+    if status == 0 {
+        fs::remove_file(pending()?)?
+    } else {
+        eprintln!(
+            "recovery incomplete; pending journal retained at {}",
+            dir.display()
+        )
+    }
+    Ok(status)
+}
 pub fn watch(a: &[String], all: &Topo) -> R<i32> {
     if a[0] == "recover" {
         if a.len() != 3 || a[2] != "--apply" {
             return Err("recover DIR --apply".into());
         }
+        let _writer = writer(Some(Path::new(&a[1])))?;
         let _guard = lock(Path::new(&a[1]), false)?;
-        return recover(Path::new(&a[1]));
+        arm(Path::new(&a[1]))?;
+        return finish(Path::new(&a[1]));
     }
     if a.len() < 5 || !matches!(a[3].as_str(), "hard" | "hybrid") {
         return Err("see --help".into());
@@ -231,12 +310,25 @@ pub fn watch(a: &[String], all: &Topo) -> R<i32> {
         [flag, x] if flag == "--only" => Some(x),
         _ => return Err("invalid watch options".into()),
     };
+    let _writer = if apply { Some(writer(None)?) } else { None };
     let (owner, id) = open(&a[1], apply)?;
     let pinned = only
         .filter(|x| x.parse::<u32>().is_ok())
         .map(|x| open(x, false))
         .transpose()?;
-    let cores: BTreeSet<_> = select(all, &a[2])?.iter().map(|c| c.core).collect();
+    let shared_l3 = a[0] == "watch-l3";
+    let chosen = if shared_l3 {
+        let group = l3_group(all, &a[2])?;
+        eprintln!(
+            "owner PID {} reserves shared L3, excluding other matching processes: {}",
+            id.pid,
+            describe_l3(&group)
+        );
+        group
+    } else {
+        select(all, &a[2])?
+    };
+    let cores: BTreeSet<_> = chosen.iter().map(|c| c.core).collect();
     let reserved: Topo = all
         .iter()
         .filter(|c| cores.contains(&c.core))
@@ -250,6 +342,7 @@ pub fn watch(a: &[String], all: &Topo) -> R<i32> {
         reserved,
         all,
         hybrid: a[3] == "hybrid",
+        shared_l3,
         dir,
         apply,
         owner_handle: owner.0,
@@ -261,9 +354,18 @@ pub fn watch(a: &[String], all: &Topo) -> R<i32> {
             "Ctrl+C",
         )?;
     }
-    let _guard = if apply { Some(lock(dir, true)?) } else { None };
+    let _guard = if apply {
+        {
+            let guard = lock(dir, true)?;
+            arm(dir)?;
+            Some(guard)
+        }
+    } else {
+        None
+    };
     let result = (|| -> R<()> {
         let mut warned = BTreeSet::new();
+        let mut first = true;
         loop {
             if STOP.load(Ordering::Relaxed)
                 || dir.join("STOP").exists()
@@ -272,6 +374,12 @@ pub fn watch(a: &[String], all: &Topo) -> R<i32> {
                 break;
             }
             policy.change(owner.0, state(owner.0, id.pid)?, true)?;
+            if first && shared_l3 {
+                eprintln!(
+                    "hard = affinity mask; sets preference = not guaranteed. Skipped processes may still use the reserved CPUs."
+                );
+                first = false;
+            }
             let snapshot = processes()?;
             let current: BTreeSet<_> = snapshot.iter().map(|x| x.0).collect();
             warned.retain(|pid| current.contains(pid));
@@ -321,7 +429,7 @@ pub fn watch(a: &[String], all: &Topo) -> R<i32> {
         }
         Ok(())
     })();
-    let status = if apply { recover(dir)? } else { 0 };
+    let status = if apply { finish(dir)? } else { 0 };
     result?;
     Ok(status)
 }

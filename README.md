@@ -77,3 +77,24 @@ affinity-runner.exe dry-run run cpu=0:2,1:3 out02 -- worker.exe
 本版 recover 只接受含 watch-v2.lock 的本版紀錄。已完成項目以 .done 標記，請保留整個紀錄目錄。--only 數字 PID 必須已存在且身分相符。
 
 授權條款見 [BSD 3-Clause](LICENSE)。
+## Threadripper 共用 L3 常駐綁定與排除
+
+~~~bat
+affinity-runner.exe list-l3
+affinity-runner.exe watch-l3 1234 l3=3 hybrid session03
+affinity-runner.exe watch-l3 1234 l3=3 hybrid session03 --apply
+~~~
+
+list-l3 每行一組，列出實體核心、SMT 邏輯 CPU、NUMA 與各 Processor Group 遮罩。依 Windows 回報的共用 L3 判斷，不假定每組固定八核或等於一顆 CCD。也可將 l3=3 換成 core=31 或 cpu=0:62，自動擴展到該 CPU 共用的完整 L3。一次限一組，跨組選擇或沒有剩餘核心時拒絕。
+
+第一個 watch-l3 僅預覽，第二個持續維持目標並排除其他可操作程序，包含新程序。可用 --only 指定排除範圍。每次掃描後等 500ms。目標退出、Ctrl+C 或紀錄目錄出現 STOP 時嘗試還原。每次請用新目錄。異常中止後使用 affinity-runner.exe recover session03 --apply。此版共用寫入鎖，部分還原失敗後會在 LOCALAPPDATA 保留待還原目錄索引。
+
+hard 只接受能安全還原的硬遮罩。hybrid 對跨群組或無法確定原硬遮罩的程序採 CPU Sets 偏好。若程序已有硬限制，偏好無法突破。無權限、關鍵程序或排除後原遮罩無剩餘核心會跳過。查看 skip、hard、sets preference 訊息。無法保證系統獨佔。
+
+### Windows x64 實測
+
+測試機有兩個 Processor Group、64 個實體核心、128 個邏輯 CPU、8 組 L3。用 --only 限定自建探針，未變更其他使用者程序。
+
+- hard 選 L3 3（核心 24–31，CPU 0:48–0:63）。新啟動的滿載探針排除後只取樣到 0:32–0:35。兩程序在第 5 秒自行重設遮罩，監看器重新套用並核對成功，停止後兩者還原。目標在重設至重套之間有 4 次組外取樣，輪詢無法阻止短暫偏離。
+- 16 個保留邏輯 CPU 各取 8 秒的 Processor Time，平均 2.45%，包含目標和系統活動。此值不是逐執行緒追蹤。
+- hybrid 指定 core=63，展開到 L3 7。兩個跨群組程序的 CPU Sets 分別為 16 與 112，讀回無交集，停止後還原。僅驗證偏好設定。

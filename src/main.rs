@@ -140,7 +140,14 @@ fn topology() -> R<Topo> {
             group,
             logical,
             core,
-            l3: caches.iter().position(|c| c.contains(&(group, logical))),
+            l3: {
+                let mut hits = caches
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.contains(&(group, logical)));
+                let first = hits.next().map(|(i, _)| i);
+                if hits.next().is_some() { None } else { first }
+            },
             numa,
             set,
         });
@@ -176,6 +183,30 @@ fn select(all: &[Cpu], spec: &str) -> R<Topo> {
         .cloned()
         .collect())
 }
+fn l3_group(all: &[Cpu], spec: &str) -> R<Topo> {
+    let chosen = select(all, spec)?;
+    let id = chosen[0]
+        .l3
+        .ok_or("Windows did not report shared L3 for this CPU")?;
+    if chosen.iter().any(|c| c.l3 != Some(id)) {
+        return Err("select one shared L3 group".into());
+    }
+    let group: Topo = all.iter().filter(|c| c.l3 == Some(id)).cloned().collect();
+    let cores: BTreeSet<_> = group.iter().map(|c| c.core).collect();
+    if all
+        .iter()
+        .any(|c| cores.contains(&c.core) && c.l3 != Some(id))
+    {
+        return Err("inconsistent SMT/L3 topology".into());
+    }
+    Ok(group)
+}
+fn describe_l3(group: &[Cpu]) -> Value {
+    json!({"l3":group[0].l3,"cores":group.iter().map(|c|c.core).collect::<BTreeSet<_>>(),
+ "numa":group.iter().map(|c|c.numa).collect::<BTreeSet<_>>(),
+ "cpus":group.iter().map(|c|&c.cpu).collect::<Vec<_>>(),
+ "group_masks_hex":masks(group).into_iter().map(|(g,m)|(g,format!("{m:016x}"))).collect::<BTreeMap<_,_>>()})
+}
 fn masks(cpus: &[Cpu]) -> BTreeMap<u16, usize> {
     let mut m = BTreeMap::new();
     for c in cpus {
@@ -198,7 +229,7 @@ fn cli() -> R<i32> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.is_empty() || args == ["--help"] {
         println!(
-            "affinity-runner list | show PID|name.exe | plan PID|name.exe hard|sets SELECT PLAN.json | apply PLAN.json BACKUP.json | restore BACKUP.json [--apply]\nrun SELECT OUT [--cwd DIR] [--timeout-ms MS] -- EXE [ARGS...]\nbatch JOBS.json OUT\ndry-run run ... | dry-run batch JOBS.json OUT\nwatch PID|name.exe SELECT hard|hybrid DIR [--only PID|name.exe] [--apply] | recover DIR --apply\nSELECT: core=0,1 | l3=0 | cpu=0:2,1:4"
+            "affinity-runner list-l3 | list | show PID|name.exe | plan PID|name.exe hard|sets SELECT PLAN.json | apply PLAN.json BACKUP.json | restore BACKUP.json [--apply]\nrun SELECT OUT [--cwd DIR] [--timeout-ms MS] -- EXE [ARGS...]\nbatch JOBS.json OUT\ndry-run run ... | dry-run batch JOBS.json OUT\nwatch-l3 PID|name.exe l3=N|core=N|cpu=G:N hard|hybrid DIR [--only PID|name.exe] [--apply]\nwatch PID|name.exe SELECT hard|hybrid DIR [--only PID|name.exe] [--apply] | recover DIR --apply\nSELECT: core=0,1 | l3=0 | cpu=0:2,1:4"
         );
         return Ok(0);
     }
@@ -218,7 +249,20 @@ fn cli() -> R<i32> {
             }
             Ok(0)
         }
-        "watch" | "recover" => attach::watch(&args, &all),
+        "list-l3" if args.len() == 1 => {
+            let ids = all.iter().filter_map(|c| c.l3).collect::<BTreeSet<_>>();
+            if ids.is_empty() {
+                return Err("no unambiguous L3 topology".into());
+            }
+            for id in ids {
+                println!("{}", describe_l3(&l3_group(&all, &format!("l3={id}"))?))
+            }
+            if all.iter().any(|c| c.l3.is_none()) {
+                eprintln!("Warning: unknown L3 membership for some CPUs")
+            }
+            Ok(0)
+        }
+        "watch-l3" | "watch" | "recover" => attach::watch(&args, &all),
         "dry-run" if args.len() > 1 => schedule::run(&args, &all),
         "run" | "batch" => schedule::run(&args, &all),
         _ => attach::run(&args, &all),

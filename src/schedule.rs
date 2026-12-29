@@ -34,6 +34,9 @@ struct Work {
     id: usize,
     iteration: usize,
 }
+fn eligible(w: &Work, busy: &BTreeSet<usize>, running: usize, max: usize) -> bool {
+    running < max && w.cpus.iter().all(|c| !busy.contains(&c.core))
+}
 struct Live {
     job: Handle,
     child: Child,
@@ -310,7 +313,7 @@ pub fn run(a: &[String], all: &Topo) -> R<i32> {
                 .map(|c| c.core)
                 .collect::<BTreeSet<_>>();
             let limited = running >= max;
-            let starts = conflicts.is_empty() && !limited;
+            let starts = eligible(&w, &busy, running, max);
             if starts {
                 busy.extend(w.cpus.iter().map(|c| c.core));
                 running += 1;
@@ -348,7 +351,7 @@ pub fn run(a: &[String], all: &Topo) -> R<i32> {
         while live.len() < max {
             let Some(idx) = queue
                 .iter()
-                .position(|w| w.cpus.iter().all(|c| !busy.contains(&c.core)))
+                .position(|w| eligible(w, &busy, live.len(), max))
             else {
                 break;
             };
